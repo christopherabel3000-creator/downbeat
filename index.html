@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14121f">
+<meta name="description" content="Downbeat: a keyboard-first, screen-reader-friendly music studio.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Downbeat">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="stylesheet" href="styles.css">
+<title>Downbeat</title>
+</head>
+<body>
+<header class="top">
+  <h1>Downbeat</h1>
+  <p class="tagline">Make beats and songs from the keyboard.</p>
+</header>
+
+<main>
+  <section aria-labelledby="h-transport" class="panel transport">
+    <h2 id="h-transport">Transport</h2>
+    <div class="row-controls">
+      <button id="play" type="button" class="primary">Play</button>
+      <button id="record" type="button" aria-pressed="false">Record</button>
+      <label>Tempo <input id="tempo" type="number" min="40" max="240" step="1" inputmode="numeric"></label>
+      <button id="tap" type="button">Tap tempo</button>
+      <label>Swing <input id="swing" type="range" min="0" max="100" step="5"></label>
+      <label><input id="metronome" type="checkbox"> Metronome</label>
+      <label><input id="countin" type="checkbox"> Count in before recording</label>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-pattern" class="panel">
+    <h2 id="h-pattern">Pattern</h2>
+    <div id="grid" role="grid" aria-label="Pattern editor" class="grid"></div>
+    <details class="help">
+      <summary>Keyboard commands</summary>
+      <h3>Moving</h3>
+      <ul>
+        <li>Left and Right arrows: one step. Control plus arrow: one beat.</li>
+        <li>Page Up and Page Down: previous or next bar. Home and End: start or end of the bar. Control Home and Control End: start or end of the pattern.</li>
+        <li>Up and Down arrows: previous or next track, staying at the same point in time.</li>
+      </ul>
+      <h3>Editing</h3>
+      <ul>
+        <li>Enter: turn the step on or off. Shift Enter: accent. Delete: clear the step.</li>
+        <li>Melody tracks: the letter row A S D F G H J K L semicolon plays scale notes 1 to 10 and writes them, then moves one step. Z and X: octave down or up for entry.</li>
+        <li>Shift Up and Shift Down: move a note up or down the scale. Control Shift Up and Down: by an octave.</li>
+        <li>Chord tracks: number keys 1 to 7, or the letter row, write a chord on that scale degree.</li>
+        <li>Left and right square brackets: make a note or chord shorter or longer.</li>
+        <li>Drum tracks: the letter row plays your drum tracks in order, top to bottom.</li>
+        <li>Control C and Control V: copy and paste the current bar of this track. Control Z and Control Y: undo and redo.</li>
+      </ul>
+      <h3>Listening and status</h3>
+      <ul>
+        <li>Space: play or stop. Escape: stop.</li>
+        <li>B: read this bar of the track. P: preview this bar of the track alone.</li>
+        <li>T: transport status. I: track info.</li>
+        <li>M: mute track. O: solo track. C: metronome on or off. R: record on or off.</li>
+        <li>Comma and period: tempo down or up by 1, or by 5 with Shift.</li>
+      </ul>
+      <p>Empty steps are read as just their position. While recording, play along with the letter row; hits snap to the nearest step.</p>
+    </details>
+  </section>
+
+  <section aria-labelledby="h-track" class="panel">
+    <h2 id="h-track">Selected track</h2>
+    <div id="track-settings" class="form-grid"></div>
+  </section>
+
+  <section aria-labelledby="h-pads" class="panel">
+    <h2 id="h-pads">Pads</h2>
+    <div id="pads" class="pads"></div>
+  </section>
+
+  <section aria-labelledby="h-song" class="panel">
+    <h2 id="h-song">Song</h2>
+    <div class="form-grid">
+      <label>Time signature <select id="timesig"></select></label>
+      <label id="grouping-wrap">Beat grouping <select id="grouping"></select></label>
+      <label>Key <select id="root"></select></label>
+      <label>Scale <select id="scale"></select></label>
+      <label>Length <select id="bars"></select></label>
+      <label>Drum kit <select id="kit"></select></label>
+      <label>Swing feel <select id="swingunit"><option value="sixteenth">Sixteenth notes</option><option value="eighth">Eighth notes</option></select></label>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-add" class="panel">
+    <h2 id="h-add">Add a track</h2>
+    <div class="form-grid">
+      <label>Type <select id="add-kind"><option value="drum">Drum sound</option><option value="melody">Melody</option><option value="chords">Chords</option></select></label>
+      <label>Instrument <select id="add-inst"></select></label>
+      <button id="add-track" type="button">Add track</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-style" class="panel">
+    <h2 id="h-style">Start from a style</h2>
+    <p class="note">Loading a style replaces the current pattern. Undo brings it back.</p>
+    <div class="form-grid">
+      <label>Style <select id="style"></select></label>
+      <button id="load-style" type="button">Load style</button>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-project" class="panel">
+    <h2 id="h-project">Project</h2>
+    <div class="form-grid">
+      <label>Song name <input id="song-name" type="text" autocomplete="off"></label>
+      <button id="save" type="button">Save to this device</button>
+      <label>Saved songs <select id="saved"></select></label>
+      <button id="open" type="button">Open</button>
+      <button id="delete-saved" type="button">Delete saved song</button>
+    </div>
+    <div class="form-grid">
+      <label>Export length <select id="loops"><option value="1">Play the pattern once</option><option value="2">2 times</option><option value="4" selected>4 times</option><option value="8">8 times</option><option value="16">16 times</option></select></label>
+      <button id="export" type="button">Export audio</button>
+      <button id="export-json" type="button">Download project file</button>
+      <label class="file-label">Open project file <input id="import-json" type="file" accept=".json,application/json"></label>
+    </div>
+  </section>
+</main>
+
+<div id="announcer" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
