@@ -1,6 +1,7 @@
 // Starter styles. Each returns a complete song you can edit.
 import { TIME_SIGS } from './theory.js';
 import { MELODIC } from './audio.js';
+import { themeSong } from './theme.js';
 
 let counter = 0;
 export const uid = () => 't' + Date.now().toString(36) + (counter++).toString(36);
@@ -68,6 +69,10 @@ function finish(song) {
 }
 
 export const STYLES = {
+  theme: {
+    name: "Claude's theme: First Light (64 bars)",
+    make: themeSong,
+  },
   hiphop: {
     name: 'Slow hip-hop',
     make: () => finish(base({

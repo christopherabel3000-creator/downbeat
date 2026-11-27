@@ -784,7 +784,7 @@ function renderSongSettings() {
   fillSelect($('grouping'), gs.map((g) => ({ label: g.join(' + '), value: g.join(',') })), song.grouping.join(','));
   fillSelect($('root'), T.NOTE_SPEECH.map((n, i) => ({ label: n, value: i })), song.root);
   fillSelect($('scale'), Object.entries(T.SCALES).map(([k, v]) => ({ label: v.name, value: k })), song.scale);
-  fillSelect($('bars'), [1, 2, 3, 4, 6, 8].map((b) => ({ label: `${b} ${b === 1 ? 'bar' : 'bars'}`, value: b })), song.bars);
+  fillSelect($('bars'), [1, 2, 3, 4, 6, 8, 16, 32, 64].map((b) => ({ label: `${b} ${b === 1 ? 'bar' : 'bars'}`, value: b })), song.bars);
   fillSelect($('kit'), Object.entries(KITS).map(([k, v]) => ({ label: v.name, value: k })), song.kit);
   $('swingunit').value = song.swingUnit;
   $('song-name').value = song.name;
@@ -1065,7 +1065,7 @@ $('add-track').addEventListener('click', () => {
 });
 
 // ---------- styles ----------
-fillSelect($('style'), Object.entries(STYLES).map(([k, v]) => ({ label: v.name, value: k })), 'hiphop');
+fillSelect($('style'), Object.entries(STYLES).map(([k, v]) => ({ label: v.name, value: k })), 'theme');
 $('load-style').addEventListener('click', () => {
   const st = STYLES[$('style').value];
   stopPlayback();
@@ -1157,7 +1157,19 @@ async function renderAudio(loops) {
       return s.input;
     },
   };
-  for (let k = 0; k < total; k++) scheduleTick(ctx, k, 0.05 + k * tickDur(), false);
+  // Schedule a second at a time while rendering; scheduling a whole song up front is very slow.
+  const td = tickDur();
+  let k = 0;
+  const scheduleUntil = (limit) => {
+    while (k < total && 0.05 + k * td < limit) { scheduleTick(ctx, k, 0.05 + k * td, false); k++; }
+  };
+  const chunk = 1;
+  scheduleUntil(chunk + 0.5);
+  const quantum = 128 / sr;
+  for (let s = chunk; s < seconds - 0.5; s += chunk) {
+    const at = Math.round(s / quantum) * quantum;
+    ac.suspend(at).then(() => { scheduleUntil(at + chunk + 0.5); ac.resume(); });
+  }
   return ac.startRendering();
 }
 $('export').addEventListener('click', async () => {
