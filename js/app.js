@@ -109,8 +109,53 @@ function ensureAudio() {
     try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch { /* unsupported */ }
     audio = { ac, bus: buildBus(ac), strips: new Map() };
   }
-  if (audio.ac.state !== 'running') audio.ac.resume();
+  if (audio.ac.state !== 'running') audio.ac.resume().catch(() => {});
   return audio;
+}
+
+// iPhone and iPad only allow sound after a tap or key press. On the first one anywhere,
+// start the audio engine and play a moment of silence so later sounds are allowed.
+let unlocked = false;
+function unlockAudio() {
+  if (unlocked) return;
+  const a = ensureAudio();
+  try {
+    const src = a.ac.createBufferSource();
+    src.buffer = a.ac.createBuffer(1, 1, a.ac.sampleRate);
+    src.connect(a.ac.destination);
+    src.start(0);
+  } catch { /* ignore */ }
+  // Older iPhones without the audio session setting: a silent media element moves
+  // sound to the media channel so the silent switch does not mute it.
+  if (!navigator.audioSession && /iPhone|iPad|iPod/.test(navigator.userAgent)) {
+    try {
+      const el = new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=');
+      el.loop = true;
+      el.play().catch(() => {});
+    } catch { /* ignore */ }
+  }
+  if (a.ac.state === 'running') unlocked = true;
+}
+for (const ev of ['touchend', 'click', 'keydown']) document.addEventListener(ev, unlockAudio, { capture: true, passive: true });
+
+// Explains silence: no notes in what is about to play, or every track with notes muted.
+function silenceReason(mode, fromTick) {
+  const solo = song.tracks.some((t) => t.solo);
+  const audible = (t, entry) => !t.mute && (!solo || t.solo) && !(entry && entry.mute.includes(t.id));
+  const has = (sec, t) => Object.keys(sec.notes[t.id] || {}).length > 0;
+  if (mode === 'song') {
+    const segs = buildTimeline().segs.filter((sg) => sg.end > fromTick);
+    if (!segs.length) return 'The song order is empty';
+    if (!segs.some((sg) => song.tracks.some((t) => has(sg.sec, t)))) return 'The sections in the song order have no notes yet';
+    if (!segs.some((sg) => song.tracks.some((t) => has(sg.sec, t) && audible(t, sg.entry)))) return 'Every track with notes is muted, or another track is on solo';
+    const first = segs.find((sg) => song.tracks.some((t) => has(sg.sec, t) && audible(t, sg.entry)));
+    if (first !== segs[0]) return `The song starts with empty sections; sound begins at ${first.sec.name}`;
+    return '';
+  }
+  const sec = curSec();
+  if (!song.tracks.some((t) => has(sec, t))) return `${sec.name} has no notes yet. To hear another section, set Play to Whole song or switch sections`;
+  if (!song.tracks.some((t) => has(sec, t) && audible(t))) return 'Every track with notes is muted, or another track is on solo';
+  return '';
 }
 function liveCtx() {
   return {
@@ -286,13 +331,30 @@ function startPlayback(mode = $('playmode').value, fromTick = 0) {
   play.lastTick = fromTick;
   play.startTick = fromTick;
   play.tick = play.recording && song.countIn ? fromTick - T.barTicks(song) : fromTick;
-  play.nextTime = audio.ac.currentTime + 0.06;
   play.queue = [];
   play.history = [];
-  play.timer = setInterval(schedulerLoop, 25);
-  schedulerLoop();
-  requestAnimationFrame(drawPlayhead);
   updateTransport();
+  const why = silenceReason(mode, fromTick);
+  if (why) say(why);
+  const begin = () => {
+    if (!play.on) return;
+    play.nextTime = audio.ac.currentTime + 0.06;
+    play.timer = setInterval(schedulerLoop, 25);
+    schedulerLoop();
+    requestAnimationFrame(drawPlayhead);
+  };
+  if (audio.ac.state === 'running') begin();
+  else {
+    // Wait for the browser to allow sound before starting the clock.
+    const timeout = setTimeout(() => {
+      if (audio.ac.state !== 'running' && play.on) {
+        play.on = false;
+        updateTransport();
+        say('The browser is blocking sound. Press Play again, and check that this tab is not muted.');
+      }
+    }, 1500);
+    audio.ac.resume().then(() => { clearTimeout(timeout); begin(); }).catch(() => {});
+  }
 }
 function stopPlayback() {
   if (!play.on) return;
