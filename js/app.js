@@ -76,7 +76,12 @@ const secById = (id) => song.sections.find((x) => x.id === id);
 const curSec = () => secById(song.current) || song.sections[0];
 let song = initialSong();
 const view = { startBar: 0 };
-const WINDOW_BARS = 8;
+// View: how many bars the grid builds, and whether it shows all tracks or just the selected one.
+// Phones default to one track and one bar so VoiceOver has little to swipe through.
+const touchFirst = window.matchMedia && matchMedia('(pointer: coarse)').matches;
+Object.assign(view, { bars: touchFirst ? 1 : 8, tracks: touchFirst ? 'one' : 'all' });
+try { Object.assign(view, JSON.parse(localStorage.getItem('downbeat.view') || '{}')); } catch { /* ignore */ }
+const saveView = () => { try { localStorage.setItem('downbeat.view', JSON.stringify({ bars: view.bars, tracks: view.tracks })); } catch { /* ignore */ } };
 let selEntry = 0;
 const undoStack = [];
 const redoStack = [];
@@ -116,6 +121,7 @@ function ensureAudio() {
 // iPhone and iPad only allow sound after a tap or key press. On the first one anywhere,
 // start the audio engine and play a moment of silence so later sounds are allowed.
 let unlocked = false;
+let mediaEl = null;
 function unlockAudio() {
   if (unlocked) return;
   const a = ensureAudio();
@@ -127,14 +133,14 @@ function unlockAudio() {
   } catch { /* ignore */ }
   // Older iPhones without the audio session setting: a silent media element moves
   // sound to the media channel so the silent switch does not mute it.
-  if (!navigator.audioSession && /iPhone|iPad|iPod/.test(navigator.userAgent)) {
+  if (!mediaEl && !navigator.audioSession && /iPhone|iPad|iPod/.test(navigator.userAgent)) {
     try {
-      const el = new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=');
+      const el = mediaEl = new Audio('data:audio/wav;base64,UklGRmQGAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YUAGAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
       el.loop = true;
       el.play().catch(() => {});
     } catch { /* ignore */ }
   }
-  if (a.ac.state === 'running') unlocked = true;
+  unlocked = true; // Play and note previews still ask the browser to resume sound when needed.
 }
 for (const ev of ['touchend', 'click', 'keydown']) document.addEventListener(ev, unlockAudio, { capture: true, passive: true });
 
@@ -496,26 +502,28 @@ function cellEl(ti, s) {
   return row.children[1].children[s - +row.dataset.from] || null;
 }
 function windowRange(t) {
+  if (view.tracks === 'one' && t !== song.tracks[cursor.ti]) return [0, 0];
   const n = steps(t);
   if (t.length) return [0, n];
   const spb = stepsPerBar(t);
-  return [view.startBar * spb, Math.min(n, (view.startBar + WINDOW_BARS) * spb)];
+  return [view.startBar * spb, Math.min(n, (view.startBar + view.bars) * spb)];
 }
 function fitWindow() {
   const sec = curSec();
   const t = song.tracks[cursor.ti];
   if (t && !t.length) {
     const bar = Math.floor(cursor.step / stepsPerBar(t));
-    if (bar < view.startBar || bar >= view.startBar + WINDOW_BARS) view.startBar = Math.floor(bar / WINDOW_BARS) * WINDOW_BARS;
+    if (bar < view.startBar || bar >= view.startBar + view.bars) view.startBar = Math.floor(bar / view.bars) * view.bars;
   }
-  if (view.startBar >= sec.bars) view.startBar = Math.max(0, Math.floor((sec.bars - 1) / WINDOW_BARS) * WINDOW_BARS);
+  if (view.startBar >= sec.bars) view.startBar = Math.max(0, Math.floor((sec.bars - 1) / view.bars) * view.bars);
 }
 function renderWindowInfo() {
   const sec = curSec();
-  const end = Math.min(sec.bars, view.startBar + WINDOW_BARS);
-  $('window-bar').hidden = sec.bars <= WINDOW_BARS;
+  const end = Math.min(sec.bars, view.startBar + view.bars);
+  $('window-bar').hidden = sec.bars <= view.bars;
+  const t = song.tracks[cursor.ti];
+  $('section-heading').textContent = `${sec.name}, ${barsWord(sec.bars)}` + (view.tracks === 'one' && t ? `. ${t.name}` : '');
   $('win-info').textContent = `${sec.name}: bars ${view.startBar + 1} to ${end} of ${sec.bars}`;
-  $('section-heading').textContent = `${sec.name}, ${sec.bars} ${sec.bars === 1 ? 'bar' : 'bars'}`;
 }
 function clampCursor() {
   if (!song.tracks.length) { cursor.ti = 0; cursor.step = 0; return; }
@@ -534,6 +542,7 @@ function renderGrid(refocus = true) {
     row.className = 'row';
     row.setAttribute('role', 'row');
     row.dataset.kind = t.kind;
+    if (view.tracks === 'one' && ti !== cursor.ti) row.hidden = true;
     const name = document.createElement('div');
     name.className = 'track-name';
     name.setAttribute('aria-hidden', 'true');
@@ -578,6 +587,7 @@ function paintRow(ti) {
   const cells = row.children[1].children;
   const from = +row.dataset.from;
   for (let i = 0; i < cells.length; i++) paintCell(t, from + i, cells[i]);
+  if (ti === cursor.ti) updateStepStatus();
 }
 function paintCell(t, s, c) {
   const pos = T.stepPosition(song, t.res, s);
@@ -595,6 +605,7 @@ function paintCell(t, s, c) {
     if (t.kind === 'chords') text = T.chordName(song, note.deg, t.sevenths, true);
   } else if (covering(t, s)) cls += ' held';
   if (c.classList.contains('head')) cls += ' head';
+  if (song.tracks[cursor.ti] === t && cursor.step === s) cls += ' sel';
   c.className = cls;
   c.firstChild.textContent = text;
   if (document.activeElement !== c) c.setAttribute('aria-label', fullLabel(t, s));
@@ -624,7 +635,7 @@ function focusCell(ti, s, moveKind = 'jump', prefix = '') {
   if (document.activeElement === el) say(label);
   else el.focus({ preventScroll: true });
   el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  if (trackChanged) { renderTrackSettings(); renderPads(); }
+  onCursorChange(trackChanged);
 }
 
 grid.addEventListener('focusin', (e) => {
@@ -637,7 +648,7 @@ grid.addEventListener('focusin', (e) => {
   cursor.ti = ti; cursor.step = s; c.tabIndex = 0;
   const pos = T.stepPosition(song, song.tracks[ti].res, s);
   prevFocus = { ti, bar: pos.bar, beat: pos.beat };
-  if (changed) { renderTrackSettings(); renderPads(); }
+  onCursorChange(changed);
 });
 grid.addEventListener('focusout', (e) => {
   const c = e.target.closest('.cell');
@@ -650,6 +661,9 @@ grid.addEventListener('click', (e) => {
   if (!c) return;
   const ti = +c.dataset.ti, s = +c.dataset.s;
   if (document.activeElement !== c) c.focus({ preventScroll: true });
+  const t = song.tracks[ti];
+  // Tapping an existing note or chord selects it for the step editor instead of removing it.
+  if (t.kind !== 'drum' && t.notes[s]) { audition(t, t.notes[s]); say(stateSpeech(t, s)); return; }
   toggleStep(ti, s, false);
 });
 
@@ -1302,7 +1316,7 @@ function renderPads() {
       }));
     }
     box.append(h, g);
-  }
+  }  renderStepEditor();
 }
 
 // ---------- add track ----------
@@ -1319,6 +1333,139 @@ $('add-track').addEventListener('click', () => {
   edit(() => { song.tracks.splice(at, 0, t); cursor.ti = at; cursor.step = 0; });
   say(`Added ${t.name} track`);
 });
+
+// ---------- cursor without the grid, and the step editor (touch friendly) ----------
+function markSel() {
+  for (const el of grid.querySelectorAll('.cell.sel')) el.classList.remove('sel');
+  cellEl(cursor.ti, cursor.step)?.classList.add('sel');
+}
+function onCursorChange(trackChanged) {
+  markSel();
+  if (trackChanged) {
+    renderTrackSettings();
+    renderPads();
+    renderStepEditor();
+    if (view.tracks === 'one') renderWindowInfo();
+  } else updateStepStatus();
+}
+function setCursor(ti, s) {
+  const changed = ti !== cursor.ti;
+  const old = cellEl(cursor.ti, cursor.step);
+  if (old) old.tabIndex = -1;
+  cursor.ti = ti;
+  cursor.step = s;
+  let el = cellEl(ti, s);
+  if (!el || changed) { renderGrid(false); el = cellEl(ti, s); }
+  if (el) { el.tabIndex = 0; el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }
+  const label = contextLabel(ti, s, 'step');
+  const pos = T.stepPosition(song, song.tracks[ti].res, s);
+  prevFocus = { ti, bar: pos.bar, beat: pos.beat };
+  onCursorChange(changed);
+  return label;
+}
+function stepMove(dir) {
+  const t = song.tracks[cursor.ti];
+  const s = cursor.step + dir;
+  if (s < 0) return say('Start of section');
+  if (s >= steps(t)) return say('End of section');
+  say(setCursor(cursor.ti, s));
+}
+function noteMove(dir) {
+  const t = song.tracks[cursor.ti];
+  const keys = Object.keys(t.notes).map(Number).filter((k) => k < steps(t)).sort((a, b) => a - b);
+  const s = dir > 0 ? keys.find((k) => k > cursor.step) : keys.reverse().find((k) => k < cursor.step);
+  if (s === undefined) return say(dir > 0 ? 'No more notes after this' : 'No notes before this');
+  say(setCursor(cursor.ti, s));
+}
+function trackMove(dir) {
+  const ti = cursor.ti + dir;
+  if (ti < 0) return say('First track');
+  if (ti >= song.tracks.length) return say('Last track');
+  const tick = cursor.step * stT(song.tracks[cursor.ti]);
+  const nt = song.tracks[ti];
+  prevFocus = null;
+  say(setCursor(ti, Math.min(Math.floor(tick / stT(nt)), steps(nt) - 1)));
+}
+function setNoteHere(deg) {
+  const ti = cursor.ti, s = cursor.step;
+  const t = song.tracks[ti];
+  const existing = t.notes[s];
+  lastDeg[t.id] = deg;
+  edit(() => { t.notes[s] = { deg, len: existing?.len || defaultLen(t, s), vel: existing?.vel || 0.8 }; }, ti);
+  audition(t, t.notes[s]);
+  say(noteSpeech(t, t.notes[s]));
+}
+function updateStepStatus() {
+  const t = song.tracks[cursor.ti];
+  $('step-status').textContent = t ? fullLabel(t, cursor.step) : '';
+}
+function renderNoteButtons(box) {
+  const t = song.tracks[cursor.ti];
+  box.innerHTML = '';
+  if (t.kind === 'melody') {
+    const off = (entryOct[t.id] || 0) * scaleLen();
+    for (let d = 0; d <= scaleLen(); d++) {
+      box.append(buttonEl(T.midiSpeech(T.degreeToMidi(song, d + off, t.octave)), () => setNoteHere(d + off)));
+    }
+  } else {
+    for (let d = 0; d < 7; d++) box.append(buttonEl(`${d + 1}, ${T.chordName(song, d, t.sevenths)}`, () => setNoteHere(d)));
+  }
+}
+function renderStepEditor() {
+  const box = $('step-editor');
+  box.innerHTML = '';
+  const t = song.tracks[cursor.ti];
+  if (!t) return;
+  updateStepStatus();
+  const row = (...els) => { const d = document.createElement('div'); d.className = 'actions'; d.append(...els); return d; };
+  box.append(row(
+    buttonEl('Previous step', () => stepMove(-1)),
+    buttonEl('Next step', () => stepMove(1)),
+    buttonEl('Previous note', () => noteMove(-1)),
+    buttonEl('Next note', () => noteMove(1)),
+  ));
+  if (t.kind === 'drum') {
+    box.append(row(
+      buttonEl('Turn on or off', () => toggleStep(cursor.ti, cursor.step, false)),
+      buttonEl('Accent', () => toggleStep(cursor.ti, cursor.step, true)),
+    ));
+    return;
+  }
+  const h = document.createElement('h3');
+  h.textContent = t.kind === 'melody' ? 'Set the note' : 'Set the chord';
+  const notes = document.createElement('div');
+  notes.className = 'actions notes';
+  renderNoteButtons(notes);
+  box.append(h);
+  if (t.kind === 'melody') {
+    const lo = Math.max(1, t.octave - 3), opts = [];
+    for (let o = lo; o <= Math.min(7, t.octave + 3); o++) opts.push({ label: `Octave ${o}`, value: o - t.octave });
+    box.append(field('Note buttons', selectEl(opts, entryOct[t.id] || 0, (v) => { entryOct[t.id] = +v; renderNoteButtons(notes); })));
+  }
+  box.append(notes);
+  box.append(row(
+    ...(t.kind === 'melody' ? [
+      buttonEl('Higher', () => shiftPitch(1, false)),
+      buttonEl('Lower', () => shiftPitch(-1, false)),
+      buttonEl('Octave up', () => shiftPitch(1, true)),
+      buttonEl('Octave down', () => shiftPitch(-1, true)),
+    ] : []),
+    buttonEl('Longer', () => changeLength(1)),
+    buttonEl('Shorter', () => changeLength(-1)),
+    buttonEl('Accent', () => {
+      const n = t.notes[cursor.step];
+      if (!n) return say('No note here');
+      edit(() => { n.vel = n.vel >= 0.95 ? 0.8 : 1; }, cursor.ti);
+      say(n.vel >= 0.95 ? 'Accent' : 'Accent off');
+    }),
+    buttonEl('Clear', () => clearStep()),
+  ));
+}
+
+$('view-tracks').addEventListener('change', (e) => { view.tracks = e.target.value; saveView(); renderGrid(false); renderWindowInfo(); });
+$('view-bars').addEventListener('change', (e) => { view.bars = +e.target.value; view.startBar = 0; saveView(); renderGrid(false); });
+$('prev-track').addEventListener('click', () => trackMove(-1));
+$('next-track').addEventListener('click', () => trackMove(1));
 
 // ---------- sections and arrangement ----------
 const BAR_CHOICES = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
@@ -1556,13 +1703,13 @@ $('win-prev').addEventListener('click', () => shiftWindow(-1));
 $('win-next').addEventListener('click', () => shiftWindow(1));
 function shiftWindow(dir) {
   const sec = curSec();
-  const start = view.startBar + dir * WINDOW_BARS;
+  const start = view.startBar + dir * view.bars;
   if (start < 0 || start >= sec.bars) return say(dir < 0 ? 'Already at the first bars' : 'Already at the last bars');
   view.startBar = start;
   const t = song.tracks[cursor.ti];
   if (t && !t.length) cursor.step = start * stepsPerBar(t);
   renderGrid(false);
-  say(`Bars ${start + 1} to ${Math.min(sec.bars, start + WINDOW_BARS)}`);
+  say(`Bars ${start + 1} to ${Math.min(sec.bars, start + view.bars)}`);
 }
 $('playmode').addEventListener('change', () => { if (play.on) { stopPlayback(); startPlayback(); } });
 $('undo').addEventListener('click', () => doUndo());
@@ -1712,12 +1859,15 @@ $('export').addEventListener('click', async () => {
 // ---------- startup ----------
 function renderAll() {
   updateTransport();
+  $('view-tracks').value = view.tracks;
+  $('view-bars').value = String(view.bars);
   renderSongSettings();
   renderSections();
   renderArrangement();
   renderGrid();
   renderTrackSettings();
   renderPads();
+  renderStepEditor();
 }
 renderAddInst();
 renderSaved();

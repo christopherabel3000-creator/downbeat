@@ -41,6 +41,12 @@
     <h2 id="h-pattern">Pattern</h2>
     <p id="section-heading" class="section-heading"></p>
     <p id="now-playing" class="note"></p>
+    <div class="form-grid view-controls">
+      <label>Show <select id="view-tracks"><option value="all">All tracks</option><option value="one">Selected track only</option></select></label>
+      <label>Bars shown <select id="view-bars"><option value="1">1</option><option value="2">2</option><option value="4">4</option><option value="8">8</option></select></label>
+      <button id="prev-track" type="button">Previous track</button>
+      <button id="next-track" type="button">Next track</button>
+    </div>
     <div id="window-bar" class="window-bar">
       <button id="win-prev" type="button">Earlier bars</button>
       <span id="win-info"></span>
@@ -74,8 +80,14 @@
         <li>M: mute track. O: solo track. C: metronome on or off. R: record on or off.</li>
         <li>Comma and period: tempo down or up by 1, or by 5 with Shift.</li>
       </ul>
-      <p>The grid shows 8 bars at a time; moving past them brings the next bars in automatically. Empty steps are read as just their position. While recording, play along with the letter row; hits snap to the nearest step.</p>
+      <p>On a touch screen, tap a step to select it, then use the Step editor to set its note or chord. The grid shows a few bars at a time; moving past them brings the next bars in automatically. Empty steps are read as just their position. While recording, play along with the letter row; hits snap to the nearest step.</p>
     </details>
+  </section>
+
+  <section aria-labelledby="h-step" class="panel">
+    <h2 id="h-step">Step editor</h2>
+    <p id="step-status"></p>
+    <div id="step-editor" class="step-editor"></div>
   </section>
 
   <section aria-labelledby="h-arr" class="panel">

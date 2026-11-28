@@ -109,3 +109,14 @@ button.primary { background: var(--accent); color: #1b1300; border-color: var(--
 .entry-settings h3 { width: 100%; margin: 0; color: var(--text); }
 .entry-settings fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 6px 14px; width: 100%; margin: 0; }
 .entry-settings legend { color: var(--muted); padding: 0 4px; }
+
+.view-controls { margin-bottom: 8px; }
+.cell.sel { box-shadow: 0 0 0 3px var(--focus); z-index: 1; }
+.step-editor { display: grid; gap: 12px; }
+.step-editor .actions { gap: 8px; }
+.step-editor .notes button { min-width: 64px; min-height: 52px; }
+#step-status { margin: 0 0 8px; font-weight: 600; }
+@media (max-width: 600px) {
+  .form-grid label { max-width: 100%; flex-wrap: wrap; }
+  .form-grid select { max-width: calc(100vw - 80px); }
+}
