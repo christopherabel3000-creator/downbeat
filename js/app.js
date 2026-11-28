@@ -11,18 +11,55 @@ const LETTERS = ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';'];
 function store(key, value) { try { localStorage.setItem(key, value); } catch { /* storage unavailable */ } }
 function fetchStored(key) { try { return localStorage.getItem(key); } catch { return null; } }
 
+// A song has tracks (instruments and mix), sections (each with its own notes and length)
+// and an arrangement (the order sections play in, with repeats, key shifts and mutes).
+// track.notes is a live view of that track's notes in the section being edited.
+function attachTrack(t) {
+  delete t.notes;
+  Object.defineProperty(t, 'notes', {
+    configurable: true,
+    enumerable: false,
+    get() { const sec = curSec(); return (sec.notes[this.id] ||= {}); },
+    set(v) { curSec().notes[this.id] = v; },
+  });
+  return t;
+}
+
 function normalize(s) {
-  const d = STYLES.blank.make();
-  const out = { ...d, ...s };
-  if (!T.TIME_SIGS[out.timeSig]) out.timeSig = '4/4';
-  if (!Array.isArray(out.grouping)) out.grouping = T.TIME_SIGS[out.timeSig].groupings[0];
-  if (!KITS[out.kit]) out.kit = 'punchy';
+  const out = {
+    version: 2,
+    name: s.name || 'Untitled',
+    tempo: s.tempo || 100,
+    swing: s.swing || 0,
+    swingUnit: s.swingUnit || 'sixteenth',
+    timeSig: T.TIME_SIGS[s.timeSig] ? s.timeSig : '4/4',
+    root: s.root ?? 0,
+    scale: T.SCALES[s.scale] ? s.scale : 'major',
+    kit: KITS[s.kit] ? s.kit : 'punchy',
+    metronome: !!s.metronome,
+    countIn: s.countIn ?? true,
+  };
+  out.grouping = Array.isArray(s.grouping) ? s.grouping : T.TIME_SIGS[out.timeSig].groupings[0];
   out.tracks = (s.tracks || []).map((t) => ({
     id: t.id || uid(), kind: t.kind || 'drum', instrument: t.instrument || 'kick', name: t.name || 'Track',
     res: t.res || 4, length: t.length || null, volume: t.volume ?? 0.8, pan: t.pan ?? 0, reverb: t.reverb ?? 0.12,
     mute: !!t.mute, solo: !!t.solo, octave: t.octave ?? 3, style: t.style || 'block', arpRes: t.arpRes || 2,
-    sevenths: !!t.sevenths, notes: t.notes || {},
+    sevenths: !!t.sevenths,
   }));
+  if (Array.isArray(s.sections) && s.sections.length) {
+    out.sections = s.sections.map((x) => ({ id: x.id || uid(), name: x.name || 'Section', bars: x.bars || 4, notes: x.notes || {} }));
+    out.arrangement = (s.arrangement || [])
+      .filter((e) => out.sections.some((x) => x.id === e.section))
+      .map((e) => ({ id: e.id || uid(), section: e.section, repeats: e.repeats || 1, transpose: e.transpose || 0, mute: e.mute || [] }));
+  } else {
+    // Older single-pattern songs become one section.
+    const sec = { id: uid(), name: 'Main', bars: s.bars || 2, notes: {} };
+    (s.tracks || []).forEach((t, i) => { sec.notes[out.tracks[i].id] = t.notes || {}; });
+    out.sections = [sec];
+    out.arrangement = [{ id: uid(), section: sec.id, repeats: 1, transpose: 0, mute: [] }];
+  }
+  out.current = out.sections.some((x) => x.id === s.current) ? s.current : out.sections[0].id;
+  out.tracks.forEach(attachTrack);
   return out;
 }
 
@@ -31,11 +68,16 @@ function initialSong() {
   if (raw) {
     try { const o = JSON.parse(raw); if (o && Array.isArray(o.tracks)) return normalize(o); } catch { /* ignore */ }
   }
-  return STYLES.hiphop.make();
+  return normalize(STYLES.theme.make());
 }
 
 // ---------- state ----------
+const secById = (id) => song.sections.find((x) => x.id === id);
+const curSec = () => secById(song.current) || song.sections[0];
 let song = initialSong();
+const view = { startBar: 0 };
+const WINDOW_BARS = 8;
+let selEntry = 0;
 const undoStack = [];
 const redoStack = [];
 const cursor = { ti: 0, step: 0 };
@@ -45,7 +87,7 @@ const lastDeg = {};
 let clipboard = null;
 let audio = null;
 const recMarks = new WeakMap();
-const play = { on: false, tick: 0, nextTime: 0, timer: 0, queue: [], history: [], recording: false };
+const play = { on: false, tick: 0, nextTime: 0, timer: 0, queue: [], history: [], recording: false, mode: 'section', tl: null, startTick: 0, endTime: 0, lastTick: 0, nowSeg: null };
 let saveTimer = 0;
 
 // ---------- speech ----------
@@ -88,7 +130,42 @@ const unitDur = () => (60 / song.tempo) * (4 / sigInfo().unit);
 const tickDur = () => unitDur() / TPU;
 const stT = (t) => TPU / t.res;
 const stepsPerBar = (t) => sigInfo().beats * t.res;
-const steps = (t) => t.length || song.bars * stepsPerBar(t);
+const stepsIn = (t, sec) => t.length || sec.bars * stepsPerBar(t);
+const steps = (t) => stepsIn(t, curSec());
+const sectionTicks = (sec) => sec.bars * T.barTicks(song);
+
+// The song timeline: every arrangement entry and repeat, laid end to end in ticks.
+function buildTimeline() {
+  const segs = [];
+  let start = 0;
+  for (const entry of song.arrangement) {
+    const sec = secById(entry.section);
+    if (!sec) continue;
+    for (let r = 0; r < entry.repeats; r++) {
+      segs.push({ start, end: start + sectionTicks(sec), sec, entry, rep: r });
+      start += sectionTicks(sec);
+    }
+  }
+  return { segs, total: start };
+}
+function segmentAt(tl, tick) {
+  let lo = 0, hi = tl.segs.length - 1;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    const sg = tl.segs[m];
+    if (tick < sg.start) hi = m - 1;
+    else if (tick >= sg.end) lo = m + 1;
+    else return sg;
+  }
+  return null;
+}
+function songLengthText(tl = buildTimeline()) {
+  const bars = Math.round(tl.total / T.barTicks(song));
+  const secs = Math.round(tl.total * tickDur());
+  const m = Math.floor(secs / 60), sx = secs % 60;
+  const time = m ? `${m} ${m === 1 ? 'minute' : 'minutes'} ${sx} ${sx === 1 ? 'second' : 'seconds'}` : `${sx} seconds`;
+  return { bars, time, short: `${bars} bars, ${m}:${String(sx).padStart(2, '0')}` };
+}
 const stepDur = (t) => stT(t) * tickDur();
 const scaleLen = () => T.SCALES[song.scale].steps.length;
 
@@ -111,14 +188,14 @@ function swingOffset(t, step) {
 }
 
 // ---------- playing sounds ----------
-function trigger(ctx, t, note, time) {
+function trigger(ctx, t, note, time, tr = 0) {
   const sd = stepDur(t);
   const out = ctx.out(t);
   if (t.kind === 'drum') return playDrum(ctx.ac, out, t.instrument, time, note.vel, KITS[song.kit]);
   if (t.kind === 'melody') {
-    return playNote(ctx.ac, out, t.instrument, T.degreeToMidi(song, note.deg, t.octave), time, note.len * sd * 0.92, note.vel);
+    return playNote(ctx.ac, out, t.instrument, T.degreeToMidi(song, note.deg, t.octave) + tr, time, note.len * sd * 0.92, note.vel);
   }
-  const ms = T.chordMidis(song, note.deg, t.octave, t.sevenths);
+  const ms = T.chordMidis(song, note.deg, t.octave, t.sevenths).map((m) => m + tr);
   const dur = note.len * sd;
   const v = note.vel * 0.75;
   switch (t.style) {
@@ -148,28 +225,36 @@ function audition(t, note) {
   trigger(liveCtx(), t, note, audio.ac.currentTime + 0.005);
 }
 
-function scheduleTick(ctx, tick, time, live) {
+// src: { mode: 'section' } loops the section being edited; { mode: 'song', tl } follows the arrangement.
+function scheduleTick(ctx, tick, time, live, src, startTick = 0) {
   const bt = T.barTicks(song);
-  if (live && tick % TPU === 0 && (song.metronome || tick < 0)) {
+  const counting = live && tick < startTick;
+  if (live && tick % TPU === 0 && (song.metronome || counting)) {
     const within = ((tick % bt) + bt) % bt;
     const level = within === 0 ? 2 : T.groupIndexOf(song, within / TPU) > 0 ? 1 : 0;
     playClick(ctx.ac, audio.bus.click, time, level);
   }
-  if (tick < 0) return;
+  if (counting || tick < 0) return;
+  let sec, local, entry = null;
+  if (src.mode === 'song') {
+    const sg = segmentAt(src.tl, tick);
+    if (!sg) return;
+    sec = sg.sec; local = tick - sg.start; entry = sg.entry;
+  } else { sec = curSec(); local = tick; }
   const solo = song.tracks.some((t) => t.solo);
   for (const t of song.tracks) {
     const st = stT(t);
-    if (tick % st) continue;
-    const step = (tick / st) % steps(t);
-    if (t.mute || (solo && !t.solo)) continue;
-    const note = t.notes[step];
+    if (local % st) continue;
+    const step = (local / st) % stepsIn(t, sec);
+    if (t.mute || (solo && !t.solo) || (entry && entry.mute.includes(t.id))) continue;
+    const note = sec.notes[t.id]?.[step];
     if (!note) continue;
     if (live && recMarks.has(note)) {
       const mark = recMarks.get(note);
       recMarks.delete(note);
       if (Math.abs(time - mark) < 0.03) continue; // already heard when it was played in
     }
-    trigger(ctx, t, note, time + swingOffset(t, step));
+    trigger(ctx, t, note, time + swingOffset(t, step), entry ? entry.transpose : 0);
   }
 }
 
@@ -177,7 +262,11 @@ function schedulerLoop() {
   if (!play.on) return;
   const ctx = liveCtx();
   while (play.nextTime < audio.ac.currentTime + 0.12) {
-    scheduleTick(ctx, play.tick, play.nextTime, true);
+    if (play.mode === 'song' && play.tick >= play.tl.total) {
+      if (!play.endTime) play.endTime = play.nextTime;
+      break;
+    }
+    scheduleTick(ctx, play.tick, play.nextTime, true, play.mode === 'song' ? { mode: 'song', tl: play.tl } : { mode: 'section' }, play.startTick);
     const e = { tick: play.tick, time: play.nextTime };
     play.queue.push(e);
     play.history.push(e);
@@ -187,11 +276,16 @@ function schedulerLoop() {
   }
 }
 
-function startPlayback() {
+function startPlayback(mode = $('playmode').value, fromTick = 0) {
   ensureAudio();
   if (play.on) return;
   play.on = true;
-  play.tick = play.recording && song.countIn ? -T.barTicks(song) : 0;
+  play.mode = mode;
+  play.tl = buildTimeline();
+  play.endTime = 0;
+  play.lastTick = fromTick;
+  play.startTick = fromTick;
+  play.tick = play.recording && song.countIn ? fromTick - T.barTicks(song) : fromTick;
   play.nextTime = audio.ac.currentTime + 0.06;
   play.queue = [];
   play.history = [];
@@ -206,26 +300,54 @@ function stopPlayback() {
   clearInterval(play.timer);
   for (const el of headCells.values()) el?.classList.remove('head');
   headCells.clear();
+  $('now-playing').textContent = '';
   updateTransport();
 }
-function togglePlay() {
-  if (play.on) { stopPlayback(); say('Stopped'); }
-  else { startPlayback(); if (play.recording && song.countIn) say('Count in'); }
+function togglePlay(mode) {
+  if (play.on) { stopPlayback(); say('Stopped'); return; }
+  startPlayback(mode);
+  if (play.recording && song.countIn) say('Count in');
+}
+function playFromEntry(i) {
+  stopPlayback();
+  const tl = buildTimeline();
+  const sg = tl.segs.find((x) => x.entry === song.arrangement[i]);
+  if (!sg) return;
+  startPlayback('song', sg.start);
+  if (play.recording && song.countIn) say('Count in');
 }
 
 // ---------- playhead ----------
 const headCells = new Map();
+function clearHeads() {
+  for (const el of headCells.values()) el?.classList.remove('head');
+  headCells.clear();
+}
 function drawPlayhead() {
   if (!play.on) return;
   const now = audio.ac.currentTime;
+  if (play.endTime && now > play.endTime + 0.2) { stopPlayback(); say('End of song'); return; }
   let cur = null;
   while (play.queue.length && play.queue[0].time <= now) cur = play.queue.shift();
-  if (cur && cur.tick >= 0) {
-    song.tracks.forEach((t, ti) => {
-      const el = cellEl(ti, Math.floor(cur.tick / stT(t)) % steps(t));
-      const prev = headCells.get(ti);
-      if (prev !== el) { prev?.classList.remove('head'); el?.classList.add('head'); headCells.set(ti, el); }
-    });
+  if (cur && cur.tick >= play.startTick) {
+    play.lastTick = cur.tick;
+    let local = cur.tick;
+    if (play.mode === 'song') {
+      const sg = segmentAt(play.tl, cur.tick);
+      local = sg && sg.sec.id === song.current ? cur.tick - sg.start : null;
+      if (sg && play.nowSeg !== sg) {
+        play.nowSeg = sg;
+        $('now-playing').textContent = `Now playing: ${sg.sec.name}`;
+      }
+    }
+    if (local === null) clearHeads();
+    else {
+      song.tracks.forEach((t, ti) => {
+        const el = cellEl(ti, Math.floor(local / stT(t)) % steps(t));
+        const prev = headCells.get(ti);
+        if (prev !== el) { prev?.classList.remove('head'); el?.classList.add('head'); headCells.set(ti, el); }
+      });
+    }
   }
   requestAnimationFrame(drawPlayhead);
 }
@@ -244,8 +366,10 @@ function snapshot() {
 function edit(fn, ti = 'all') {
   snapshot();
   fn();
+  if (play.on && play.mode === 'song') play.tl = buildTimeline();
   scheduleSave();
   if (ti === 'all') renderAll();
+  else if (ti === 'list') renderArrangement(false);
   else if (ti !== null) paintRow(ti);
 }
 function restore(json) {
@@ -303,16 +427,44 @@ function contextLabel(ti, s, moveKind) {
 
 // ---------- grid ----------
 const grid = $('grid');
+// Only a window of bars is built at a time, so long sections stay fast.
 function cellEl(ti, s) {
-  return grid.children[ti]?.children[1]?.children[s] || null;
+  const row = grid.children[ti];
+  if (!row) return null;
+  return row.children[1].children[s - +row.dataset.from] || null;
+}
+function windowRange(t) {
+  const n = steps(t);
+  if (t.length) return [0, n];
+  const spb = stepsPerBar(t);
+  return [view.startBar * spb, Math.min(n, (view.startBar + WINDOW_BARS) * spb)];
+}
+function fitWindow() {
+  const sec = curSec();
+  const t = song.tracks[cursor.ti];
+  if (t && !t.length) {
+    const bar = Math.floor(cursor.step / stepsPerBar(t));
+    if (bar < view.startBar || bar >= view.startBar + WINDOW_BARS) view.startBar = Math.floor(bar / WINDOW_BARS) * WINDOW_BARS;
+  }
+  if (view.startBar >= sec.bars) view.startBar = Math.max(0, Math.floor((sec.bars - 1) / WINDOW_BARS) * WINDOW_BARS);
+}
+function renderWindowInfo() {
+  const sec = curSec();
+  const end = Math.min(sec.bars, view.startBar + WINDOW_BARS);
+  $('window-bar').hidden = sec.bars <= WINDOW_BARS;
+  $('win-info').textContent = `${sec.name}: bars ${view.startBar + 1} to ${end} of ${sec.bars}`;
+  $('section-heading').textContent = `${sec.name}, ${sec.bars} ${sec.bars === 1 ? 'bar' : 'bars'}`;
 }
 function clampCursor() {
   if (!song.tracks.length) { cursor.ti = 0; cursor.step = 0; return; }
   cursor.ti = Math.min(Math.max(0, cursor.ti), song.tracks.length - 1);
   cursor.step = Math.min(Math.max(0, cursor.step), steps(song.tracks[cursor.ti]) - 1);
 }
-function renderGrid() {
-  const hadFocus = grid.contains(document.activeElement);
+function renderGrid(refocus = true) {
+  const hadFocus = refocus && grid.contains(document.activeElement);
+  clampCursor();
+  fitWindow();
+  renderWindowInfo();
   grid.innerHTML = '';
   headCells.clear();
   song.tracks.forEach((t, ti) => {
@@ -326,8 +478,9 @@ function renderGrid() {
     row.append(name);
     const cells = document.createElement('div');
     cells.className = 'cells';
-    const n = steps(t);
-    for (let s = 0; s < n; s++) {
+    const [from, to] = windowRange(t);
+    row.dataset.from = from;
+    for (let s = from; s < to; s++) {
       const c = document.createElement('div');
       c.setAttribute('role', 'gridcell');
       c.className = 'cell';
@@ -361,7 +514,8 @@ function paintRow(ti) {
   row.classList.toggle('solo', t.solo);
   row.children[0].textContent = t.name + (t.mute ? ' · muted' : '') + (t.solo ? ' · solo' : '');
   const cells = row.children[1].children;
-  for (let s = 0; s < cells.length; s++) paintCell(t, s, cells[s]);
+  const from = +row.dataset.from;
+  for (let i = 0; i < cells.length; i++) paintCell(t, from + i, cells[i]);
 }
 function paintCell(t, s, c) {
   const pos = T.stepPosition(song, t.res, s);
@@ -385,9 +539,16 @@ function paintCell(t, s, c) {
 }
 
 function focusCell(ti, s, moveKind = 'jump', prefix = '') {
-  const el = cellEl(ti, s);
-  if (!el) return;
   const trackChanged = ti !== cursor.ti;
+  let el = cellEl(ti, s);
+  if (!el) {
+    // Outside the built window: rebuild around the new position, then focus it.
+    cursor.ti = ti;
+    cursor.step = s;
+    renderGrid(false);
+    el = cellEl(ti, s);
+    if (!el) return;
+  }
   const old = cellEl(cursor.ti, cursor.step);
   if (old && old !== el) old.tabIndex = -1;
   cursor.ti = ti;
@@ -551,18 +712,27 @@ function recordHit(ti, data) {
   for (let i = h.length - 1; i >= 0; i--) if (h[i].time <= now) { e = h[i]; break; }
   if (!e) return;
   const tickF = e.tick + (now - e.time) / tickDur();
-  if (tickF < -stT(t) / 2) return; // still counting in
-  const roundedTick = Math.round(Math.max(0, tickF) / stT(t)) * stT(t);
-  const s = (roundedTick / stT(t)) % steps(t);
+  if (tickF < play.startTick - stT(t) / 2) return; // still counting in
+  const roundedTick = Math.round(Math.max(play.startTick, tickF) / stT(t)) * stT(t);
+  let sec = curSec(), local = roundedTick;
+  if (play.mode === 'song') {
+    const sg = segmentAt(play.tl, roundedTick) || segmentAt(play.tl, roundedTick - 1);
+    if (!sg) return;
+    sec = sg.sec;
+    local = roundedTick - sg.start;
+    if (local >= sectionTicks(sec)) local -= stT(t);
+  }
+  const s = (local / stT(t)) % stepsIn(t, sec);
   const stepTime = e.time + (roundedTick - e.tick) * tickDur();
   snapshot();
-  const existing = t.notes[s];
-  t.notes[s] = t.kind === 'drum'
+  const notes = (sec.notes[t.id] ||= {});
+  const existing = notes[s];
+  notes[s] = t.kind === 'drum'
     ? { vel: data.vel }
-    : { deg: data.deg, len: existing?.len || (t.kind === 'chords' ? defaultLen(t, s) : 1), vel: data.vel };
-  recMarks.set(t.notes[s], stepTime);
+    : { deg: data.deg, len: existing?.len || 1, vel: data.vel };
+  recMarks.set(notes[s], stepTime);
   scheduleSave();
-  paintRow(ti);
+  if (sec === curSec()) paintRow(ti);
 }
 
 function drumPad(idx, accent) {
@@ -618,13 +788,21 @@ function statusText() {
   const si = sigInfo();
   let ts = `${si.beats} ${si.unit} time`;
   if (si.unit === 8 && T.TIME_SIGS[song.timeSig].groupings.length > 1) ts += `, grouped ${song.grouping.join(' ')}`;
+  const sec = curSec();
+  const len = songLengthText();
+  let state = play.on ? (play.mode === 'song' ? 'Playing song' : 'Looping section') : 'Stopped';
+  if (play.on && play.mode === 'song') {
+    const sg = segmentAt(play.tl, Math.max(0, play.lastTick));
+    if (sg) state += `, ${sg.sec.name}, song bar ${Math.floor(play.lastTick / T.barTicks(song)) + 1} of ${len.bars}`;
+  }
   const parts = [
-    play.on ? 'Playing' : 'Stopped',
+    state,
     play.recording ? 'recording' : '',
     `${song.tempo} BPM`,
     ts,
     `${T.NOTE_SPEECH[song.root]} ${T.SCALES[song.scale].name.toLowerCase()}`,
-    `${song.bars} ${song.bars === 1 ? 'bar' : 'bars'}`,
+    `editing ${sec.name}, ${sec.bars} ${sec.bars === 1 ? 'bar' : 'bars'}`,
+    `song ${len.bars} bars, ${len.time}`,
     song.swing ? `swing ${song.swing} percent` : '',
     song.metronome ? 'metronome on' : '',
   ];
@@ -635,7 +813,7 @@ function trackInfo() {
   const inst = t.kind === 'drum' ? DRUMS[t.instrument] : MELODIC[t.instrument].name;
   const kind = { drum: 'drum track', melody: 'melody track', chords: 'chord track' }[t.kind];
   const res = T.resolutionsFor(sigInfo().unit).find((r) => r.res === t.res)?.name.toLowerCase();
-  const len = t.length ? `loops every ${t.length} steps` : 'loops with the pattern';
+  const len = t.length ? `loops every ${t.length} steps` : 'loops with the section';
   const parts = [`${t.name}: ${inst}, ${kind}`, res, len, `volume ${Math.round(t.volume * 100)} percent`, t.mute ? 'muted' : '', t.solo ? 'solo' : ''];
   if (t.kind === 'melody') parts.push(`entry octave ${t.octave + (entryOct[t.id] || 0)}`);
   return parts.filter(Boolean).join(', ');
@@ -690,12 +868,15 @@ grid.addEventListener('keydown', (e) => {
   else if (k === 'ArrowDown' && e.shiftKey) shiftPitch(-1, ctrl);
   else if (k === 'ArrowUp') moveTrack(-1);
   else if (k === 'ArrowDown') moveTrack(1);
+  else if (k === 'PageDown' && e.shiftKey) gotoSection(1);
+  else if (k === 'PageUp' && e.shiftKey) gotoSection(-1);
   else if (k === 'PageDown') moveTo(cursor.ti, s + stepsPerBar(t) < steps(t) ? s + stepsPerBar(t) : steps(t), 'jump');
   else if (k === 'PageUp') moveTo(cursor.ti, s - stepsPerBar(t) >= 0 ? s - stepsPerBar(t) : -1, 'jump');
   else if (k === 'Home') moveTo(cursor.ti, ctrl ? 0 : Math.floor(s / stepsPerBar(t)) * stepsPerBar(t), 'jump');
   else if (k === 'End') moveTo(cursor.ti, ctrl ? steps(t) - 1 : Math.min(steps(t), (Math.floor(s / stepsPerBar(t)) + 1) * stepsPerBar(t)) - 1, 'jump');
   else if (k === 'Enter') toggleStep(cursor.ti, s, e.shiftKey);
   else if (k === 'Delete' || k === 'Backspace') clearStep();
+  else if (k === ' ' && e.shiftKey) { if (play.on) togglePlay(); else { startPlayback('song', 0); say('Playing song'); } }
   else if (k === ' ') togglePlay();
   else if (k === 'Escape') { if (play.on) togglePlay(); else handled = false; }
   else if (ctrl) handled = false;
@@ -745,7 +926,7 @@ function updateTransport() {
   $('metronome').checked = song.metronome;
   $('countin').checked = song.countIn;
 }
-$('play').addEventListener('click', togglePlay);
+$('play').addEventListener('click', () => togglePlay());
 $('record').addEventListener('click', toggleRecord);
 $('tempo').addEventListener('change', (e) => { setTempo(e.target.value); e.target.value = song.tempo; });
 $('swing').addEventListener('input', (e) => { song.swing = +e.target.value; scheduleSave(); e.target.setAttribute('aria-valuetext', `${song.swing} percent`); });
@@ -784,7 +965,6 @@ function renderSongSettings() {
   fillSelect($('grouping'), gs.map((g) => ({ label: g.join(' + '), value: g.join(',') })), song.grouping.join(','));
   fillSelect($('root'), T.NOTE_SPEECH.map((n, i) => ({ label: n, value: i })), song.root);
   fillSelect($('scale'), Object.entries(T.SCALES).map(([k, v]) => ({ label: v.name, value: k })), song.scale);
-  fillSelect($('bars'), [1, 2, 3, 4, 6, 8, 16, 32, 64].map((b) => ({ label: `${b} ${b === 1 ? 'bar' : 'bars'}`, value: b })), song.bars);
   fillSelect($('kit'), Object.entries(KITS).map(([k, v]) => ({ label: v.name, value: k })), song.kit);
   $('swingunit').value = song.swingUnit;
   $('song-name').value = song.name;
@@ -800,17 +980,19 @@ function remapTimeSig(newSig) {
     if (scale === 2) newRes = { 1: 1, 2: 1, 4: 2, 3: 3, 6: 3 }[t.res] || 1;
     if (scale === 0.5) newRes = { 1: 2, 2: 4, 3: 6 }[t.res] || 4;
     const newSt = TPU / newRes;
-    const nn = {};
-    for (const [k, v] of Object.entries(t.notes)) {
-      const tick = +k * oldSt;
-      const within = (tick % oldBT) * scale;
-      if (within >= newBT) continue;
-      const ns = Math.round((Math.floor(tick / oldBT) * newBT + within) / newSt);
-      if (nn[ns]) continue;
-      nn[ns] = { ...v };
-      if (v.len) nn[ns].len = Math.max(1, Math.round((v.len * oldSt * scale) / newSt));
+    for (const sec of song.sections) {
+      const nn = {};
+      for (const [k, v] of Object.entries(sec.notes[t.id] || {})) {
+        const tick = +k * oldSt;
+        const within = (tick % oldBT) * scale;
+        if (within >= newBT) continue;
+        const ns = Math.round((Math.floor(tick / oldBT) * newBT + within) / newSt);
+        if (nn[ns]) continue;
+        nn[ns] = { ...v };
+        if (v.len) nn[ns].len = Math.max(1, Math.round((v.len * oldSt * scale) / newSt));
+      }
+      sec.notes[t.id] = nn;
     }
-    t.notes = nn;
     t.res = newRes;
     t.length = null;
     if (t.kind === 'chords' && newS.unit === 8 && t.arpRes > 2) t.arpRes = 2;
@@ -825,9 +1007,10 @@ $('root').addEventListener('change', (e) => { edit(() => { song.root = +e.target
 $('scale').addEventListener('change', (e) => { edit(() => { song.scale = e.target.value; }); });
 $('kit').addEventListener('change', (e) => { edit(() => { song.kit = e.target.value; }, null); scheduleSave(); });
 $('swingunit').addEventListener('change', (e) => { song.swingUnit = e.target.value; scheduleSave(); });
-$('bars').addEventListener('change', (e) => {
-  const nb = +e.target.value;
-  const ob = song.bars;
+function setSectionBars(nb) {
+  const sec = curSec();
+  const ob = sec.bars;
+  if (nb === ob) return;
   edit(() => {
     if (nb > ob) {
       for (const t of song.tracks) {
@@ -841,10 +1024,10 @@ $('bars').addEventListener('change', (e) => {
         }
       }
     }
-    song.bars = nb;
+    sec.bars = nb;
   });
-  say(nb > ob ? `${nb} bars. Existing bars repeated into the new ones.` : `${nb} ${nb === 1 ? 'bar' : 'bars'}`);
-});
+  say(nb > ob ? `${sec.name} is now ${nb} bars. Existing bars repeated into the new ones.` : `${sec.name} is now ${nb} ${nb === 1 ? 'bar' : 'bars'}`);
+}
 
 // ---------- selected track settings ----------
 function field(labelText, control) {
@@ -889,15 +1072,17 @@ function instrumentOptions(kind) {
 
 function changeRes(t, newRes) {
   const oldSt = stT(t), newSt = TPU / newRes;
-  const nn = {};
-  for (const [k, v] of Object.entries(t.notes)) {
-    const ns = Math.round((+k * oldSt) / newSt);
-    if (nn[ns]) continue;
-    nn[ns] = { ...v };
-    if (v.len) nn[ns].len = Math.max(1, Math.round((v.len * oldSt) / newSt));
+  for (const sec of song.sections) {
+    const nn = {};
+    for (const [k, v] of Object.entries(sec.notes[t.id] || {})) {
+      const ns = Math.round((+k * oldSt) / newSt);
+      if (nn[ns]) continue;
+      nn[ns] = { ...v };
+      if (v.len) nn[ns].len = Math.max(1, Math.round((v.len * oldSt) / newSt));
+    }
+    sec.notes[t.id] = nn;
   }
   if (t.length) t.length = Math.max(1, Math.round((t.length * oldSt) / newSt));
-  t.notes = nn;
   t.res = newRes;
 }
 
@@ -945,7 +1130,7 @@ function renderTrackSettings() {
     edit(() => changeRes(t, +v));
   })));
 
-  const lenOpts = [{ label: 'Same as pattern', value: '' }];
+  const lenOpts = [{ label: 'Same as section', value: '' }];
   for (let n = 2; n <= 32; n++) lenOpts.push({ label: `${n} steps`, value: n });
   box.append(field('Loop length', selectEl(lenOpts, t.length || '', (v) => { edit(() => { t.length = v ? +v : null; }); })));
 
@@ -991,12 +1176,21 @@ function renderTrackSettings() {
       say('Moved down');
     }),
     buttonEl('Duplicate track', () => {
-      edit(() => { const c = JSON.parse(JSON.stringify(t)); c.id = uid(); c.name = `${t.name} copy`; song.tracks.splice(ti + 1, 0, c); });
+      edit(() => {
+        const c = attachTrack(JSON.parse(JSON.stringify(t)));
+        c.id = uid(); c.name = `${t.name} copy`;
+        for (const sec of song.sections) if (sec.notes[t.id]) sec.notes[c.id] = JSON.parse(JSON.stringify(sec.notes[t.id]));
+        song.tracks.splice(ti + 1, 0, c);
+      });
       say('Duplicated');
     }),
-    buttonEl('Clear track', () => { edit(() => { t.notes = {}; }, ti); say(`${t.name} cleared`); }),
+    buttonEl('Clear track in this section', () => { edit(() => { t.notes = {}; }, ti); say(`${t.name} cleared in ${curSec().name}`); }),
     buttonEl('Delete track', () => {
-      edit(() => { song.tracks.splice(ti, 1); });
+      edit(() => {
+        song.tracks.splice(ti, 1);
+        for (const sec of song.sections) delete sec.notes[t.id];
+        for (const e of song.arrangement) e.mute = e.mute.filter((id) => id !== t.id);
+      });
       say(`${t.name} deleted. Undo with Control Z in the pattern.`);
     }),
   );
@@ -1057,19 +1251,268 @@ function renderAddInst() {
 $('add-kind').addEventListener('change', renderAddInst);
 $('add-track').addEventListener('click', () => {
   const kind = $('add-kind').value, inst = $('add-inst').value;
-  const t = newTrack(kind, inst, song);
+  const t = attachTrack(newTrack(kind, inst, song));
   t.name = kind === 'drum' ? DRUMS[inst] : MELODIC[inst].name;
   const at = song.tracks.length ? cursor.ti + 1 : 0;
   edit(() => { song.tracks.splice(at, 0, t); cursor.ti = at; cursor.step = 0; });
   say(`Added ${t.name} track`);
 });
 
+// ---------- sections and arrangement ----------
+const BAR_CHOICES = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64];
+const barsWord = (n) => `${n} ${n === 1 ? 'bar' : 'bars'}`;
+const timesWord = (n) => (n === 1 ? 'once' : n === 2 ? 'twice' : `${n} times`);
+const shiftWord = (n) => (n === 0 ? 'no key shift' : `key ${n > 0 ? 'up' : 'down'} ${Math.abs(n)} ${Math.abs(n) === 1 ? 'semitone' : 'semitones'}`);
+const sectionOptions = () => song.sections.map((x) => ({ label: `${x.name}, ${barsWord(x.bars)}`, value: x.id }));
+
+function defaultPlayMode() {
+  $('playmode').value = buildTimeline().segs.length > 1 ? 'song' : 'section';
+}
+
+function renderSections() {
+  const sec = curSec();
+  fillSelect($('section-select'), sectionOptions(), sec.id);
+  $('section-name').value = sec.name;
+  const opts = BAR_CHOICES.includes(sec.bars) ? BAR_CHOICES : [...BAR_CHOICES, sec.bars].sort((a, b) => a - b);
+  fillSelect($('bars'), opts.map((b) => ({ label: barsWord(b), value: b })), sec.bars);
+}
+
+function switchSection(id) {
+  if (id === song.current) return;
+  song.current = id;
+  view.startBar = 0;
+  cursor.step = 0;
+  prevFocus = null;
+  scheduleSave();
+  clearHeads();
+  renderGrid(false);
+  renderSections();
+  renderPads();
+}
+
+function gotoSection(dir) {
+  const i = song.sections.indexOf(curSec()) + dir;
+  if (i < 0) return say('First section');
+  if (i >= song.sections.length) return say('Last section');
+  const sec = song.sections[i];
+  switchSection(sec.id);
+  focusCell(cursor.ti, 0, 'jump', `${sec.name}, ${barsWord(sec.bars)}`);
+}
+
+function renderArrangement(withSettings = true) {
+  const ol = $('arrangement');
+  ol.innerHTML = '';
+  selEntry = Math.min(Math.max(0, selEntry), song.arrangement.length - 1);
+  let bar = 1;
+  song.arrangement.forEach((e, i) => {
+    const sec = secById(e.section);
+    const total = sec.bars * e.repeats;
+    const li = document.createElement('li');
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'entry';
+    b.dataset.i = i;
+    const name = document.createElement('span');
+    name.textContent = sec.name + (e.repeats > 1 ? ` ×${e.repeats}` : '');
+    const meta = document.createElement('span');
+    meta.className = 'meta';
+    meta.textContent = `bars ${bar}–${bar + total - 1}` + (e.transpose ? ` · ${e.transpose > 0 ? '+' : ''}${e.transpose}` : '') + (e.mute.length ? ` · ${e.mute.length} muted` : '');
+    b.append(name, meta);
+    const extras = [];
+    if (e.transpose) extras.push(shiftWord(e.transpose));
+    if (e.mute.length) extras.push(`${e.mute.length} ${e.mute.length === 1 ? 'track' : 'tracks'} muted`);
+    b.setAttribute('aria-label', `${i + 1}: ${sec.name}, ${timesWord(e.repeats)}, bars ${bar} to ${bar + total - 1}${extras.length ? ', ' + extras.join(', ') : ''}`);
+    if (i === selEntry) b.setAttribute('aria-current', 'true');
+    b.addEventListener('click', () => selectEntry(i));
+    li.append(b);
+    ol.append(li);
+    bar += total;
+  });
+  const len = songLengthText();
+  $('song-summary').textContent = `${song.arrangement.length} ${song.arrangement.length === 1 ? 'entry' : 'entries'}, ${len.bars} bars, ${len.time}.`;
+  if (withSettings) renderEntrySettings();
+  else updateEntryHeading();
+}
+
+function selectEntry(i, speak = true) {
+  selEntry = i;
+  for (const b of $('arrangement').querySelectorAll('.entry')) {
+    if (+b.dataset.i === i) b.setAttribute('aria-current', 'true');
+    else b.removeAttribute('aria-current');
+  }
+  renderEntrySettings();
+  if (speak) say(`Entry ${i + 1} selected`);
+}
+function focusEntry(i) {
+  $('arrangement').querySelector(`.entry[data-i="${i}"]`)?.focus();
+}
+
+$('arrangement').addEventListener('keydown', (ev) => {
+  const b = ev.target.closest('.entry');
+  if (!b) return;
+  const i = +b.dataset.i;
+  const ctrl = ev.ctrlKey || ev.metaKey;
+  if ((ev.key === 'ArrowDown' || ev.key === 'ArrowRight') && !ctrl) { focusEntry(Math.min(i + 1, song.arrangement.length - 1)); ev.preventDefault(); }
+  else if ((ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') && !ctrl) { focusEntry(Math.max(i - 1, 0)); ev.preventDefault(); }
+  else if (ctrl && (ev.key === 'ArrowUp' || ev.key === 'ArrowDown')) { moveEntry(i, ev.key === 'ArrowUp' ? -1 : 1, true); ev.preventDefault(); }
+  else if (ev.key === 'Delete') { removeEntry(i); ev.preventDefault(); }
+});
+
+function moveEntry(i, dir, refocus) {
+  const j = i + dir;
+  if (j < 0) return say('Already first');
+  if (j >= song.arrangement.length) return say('Already last');
+  edit(() => { const a = song.arrangement; [a[i], a[j]] = [a[j], a[i]]; selEntry = j; }, 'list');
+  if (refocus) focusEntry(j);
+  say(`Moved to position ${j + 1}`);
+}
+function removeEntry(i) {
+  if (song.arrangement.length === 1) return say('A song needs at least one entry');
+  const name = secById(song.arrangement[i].section).name;
+  edit(() => { song.arrangement.splice(i, 1); selEntry = Math.min(i, song.arrangement.length - 1); }, null);
+  renderArrangement();
+  focusEntry(selEntry);
+  say(`Removed ${name} from the song. ${songLengthText().short}`);
+}
+function addEntry(after, sectionId) {
+  const e = { id: uid(), section: sectionId, repeats: 1, transpose: 0, mute: [] };
+  edit(() => { song.arrangement.splice(after + 1, 0, e); selEntry = after + 1; }, null);
+  renderArrangement();
+  focusEntry(selEntry);
+  say(`Added ${secById(sectionId).name} at position ${selEntry + 1}`);
+}
+
+function updateEntryHeading() {
+  const h = $('entry-heading');
+  const e = song.arrangement[selEntry];
+  if (h && e) h.textContent = `Entry ${selEntry + 1}: ${secById(e.section).name}`;
+}
+
+function renderEntrySettings() {
+  const box = $('entry-settings');
+  box.innerHTML = '';
+  const e = song.arrangement[selEntry];
+  if (!e) return;
+  const idx = () => song.arrangement.indexOf(e);
+  const h = document.createElement('h3');
+  h.id = 'entry-heading';
+  box.append(h);
+  updateEntryHeading();
+
+  box.append(field('Section', selectEl(sectionOptions(), e.section, (v) => { edit(() => { e.section = v; }, 'list'); })));
+  box.append(field('Plays', selectEl(Array.from({ length: 16 }, (_, i) => ({ label: timesWord(i + 1), value: i + 1 })), e.repeats, (v) => {
+    edit(() => { e.repeats = +v; }, 'list');
+    say(songLengthText().short);
+  })));
+  box.append(field('Key shift', selectEl(Array.from({ length: 25 }, (_, i) => i - 12).map((n) => ({ label: n === 0 ? 'None' : `${n > 0 ? 'Up' : 'Down'} ${Math.abs(n)} ${Math.abs(n) === 1 ? 'semitone' : 'semitones'}`, value: n })), e.transpose, (v) => {
+    edit(() => { e.transpose = +v; }, 'list');
+  })));
+  const fs = document.createElement('fieldset');
+  const lg = document.createElement('legend');
+  lg.textContent = 'Muted in this entry';
+  fs.append(lg);
+  for (const t of song.tracks) {
+    fs.append(checkEl(t.name, e.mute.includes(t.id), (v) => {
+      edit(() => { e.mute = v ? [...e.mute, t.id] : e.mute.filter((x) => x !== t.id); }, 'list');
+    }));
+  }
+  box.append(fs);
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  actions.append(
+    buttonEl('Play song from here', () => playFromEntry(idx())),
+    buttonEl('Edit this section', () => {
+      const sec = secById(e.section);
+      switchSection(sec.id);
+      focusCell(cursor.ti, 0, 'jump', `Editing ${sec.name}, ${barsWord(sec.bars)}`);
+    }),
+    buttonEl('Add this section again after', () => addEntry(idx(), e.section)),
+    buttonEl('Move earlier', () => moveEntry(idx(), -1, false)),
+    buttonEl('Move later', () => moveEntry(idx(), 1, false)),
+    buttonEl('Remove from song', () => removeEntry(idx())),
+  );
+  box.append(actions);
+}
+
+$('section-select').addEventListener('change', (ev) => {
+  switchSection(ev.target.value);
+  const sec = curSec();
+  say(`Editing ${sec.name}, ${barsWord(sec.bars)}`);
+});
+$('section-name').addEventListener('change', (ev) => {
+  const sec = curSec();
+  const name = ev.target.value.trim();
+  if (!name || name === sec.name) return;
+  edit(() => { sec.name = name; }, null);
+  renderSections();
+  renderArrangement(false);
+  renderWindowInfo();
+  say(`Renamed to ${name}`);
+});
+$('bars').addEventListener('change', (ev) => setSectionBars(+ev.target.value));
+
+function uniqueName(base) {
+  const names = new Set(song.sections.map((x) => x.name));
+  if (!names.has(base)) return base;
+  for (let n = 2; ; n++) if (!names.has(`${base} ${n}`)) return `${base} ${n}`;
+}
+$('new-section').addEventListener('click', () => {
+  const sec = { id: uid(), name: uniqueName('Section'), bars: curSec().bars, notes: {} };
+  edit(() => {
+    song.sections.push(sec);
+    song.arrangement.push({ id: uid(), section: sec.id, repeats: 1, transpose: 0, mute: [] });
+    song.current = sec.id; view.startBar = 0; cursor.step = 0; prevFocus = null;
+    selEntry = song.arrangement.length - 1;
+  });
+  say(`Added ${sec.name}, ${barsWord(sec.bars)}, empty, at the end of the song. Now editing it.`);
+});
+$('dup-section').addEventListener('click', () => {
+  const src = curSec();
+  const sec = { id: uid(), name: uniqueName(`${src.name} copy`), bars: src.bars, notes: JSON.parse(JSON.stringify(src.notes)) };
+  edit(() => {
+    song.sections.splice(song.sections.indexOf(src) + 1, 0, sec);
+    song.arrangement.push({ id: uid(), section: sec.id, repeats: 1, transpose: 0, mute: [] });
+    song.current = sec.id; view.startBar = 0; cursor.step = 0; prevFocus = null;
+    selEntry = song.arrangement.length - 1;
+  });
+  say(`Made ${sec.name} and added it to the end of the song. Now editing it.`);
+});
+$('del-section').addEventListener('click', () => {
+  if (song.sections.length === 1) return say('A song needs at least one section');
+  const sec = curSec();
+  const i = song.sections.indexOf(sec);
+  edit(() => {
+    song.sections.splice(i, 1);
+    song.arrangement = song.arrangement.filter((e) => e.section !== sec.id);
+    if (!song.arrangement.length) song.arrangement.push({ id: uid(), section: song.sections[0].id, repeats: 1, transpose: 0, mute: [] });
+    song.current = song.sections[Math.max(0, i - 1)].id; view.startBar = 0; cursor.step = 0; prevFocus = null;
+  });
+  say(`Deleted ${sec.name}. Now editing ${curSec().name}. Undo brings it back.`);
+});
+
+$('win-prev').addEventListener('click', () => shiftWindow(-1));
+$('win-next').addEventListener('click', () => shiftWindow(1));
+function shiftWindow(dir) {
+  const sec = curSec();
+  const start = view.startBar + dir * WINDOW_BARS;
+  if (start < 0 || start >= sec.bars) return say(dir < 0 ? 'Already at the first bars' : 'Already at the last bars');
+  view.startBar = start;
+  const t = song.tracks[cursor.ti];
+  if (t && !t.length) cursor.step = start * stepsPerBar(t);
+  renderGrid(false);
+  say(`Bars ${start + 1} to ${Math.min(sec.bars, start + WINDOW_BARS)}`);
+}
+$('playmode').addEventListener('change', () => { if (play.on) { stopPlayback(); startPlayback(); } });
+$('undo').addEventListener('click', () => doUndo());
+$('redo').addEventListener('click', () => doRedo());
+
 // ---------- styles ----------
 fillSelect($('style'), Object.entries(STYLES).map(([k, v]) => ({ label: v.name, value: k })), 'theme');
 $('load-style').addEventListener('click', () => {
   const st = STYLES[$('style').value];
   stopPlayback();
-  edit(() => { song = st.make(); cursor.ti = 0; cursor.step = 0; prevFocus = null; });
+  edit(() => { song = normalize(st.make()); cursor.ti = 0; cursor.step = 0; prevFocus = null; view.startBar = 0; selEntry = 0; });
+  defaultPlayMode();
   say(`Loaded ${st.name}. ${statusText()}`);
 });
 
@@ -1097,7 +1540,8 @@ $('open').addEventListener('click', () => {
   const p = projects();
   if (!n || !p[n]) return say('Nothing to open');
   stopPlayback();
-  edit(() => { song = normalize(p[n]); cursor.ti = 0; cursor.step = 0; prevFocus = null; });
+  edit(() => { song = normalize(p[n]); cursor.ti = 0; cursor.step = 0; prevFocus = null; view.startBar = 0; selEntry = 0; });
+  defaultPlayMode();
   say(`Opened ${n}`);
 });
 $('delete-saved').addEventListener('click', () => {
@@ -1136,15 +1580,19 @@ $('import-json').addEventListener('change', async (e) => {
     const o = JSON.parse(await f.text());
     if (!o || !Array.isArray(o.tracks)) throw new Error('bad');
     stopPlayback();
-    edit(() => { song = normalize(o); cursor.ti = 0; cursor.step = 0; prevFocus = null; });
+    edit(() => { song = normalize(o); cursor.ti = 0; cursor.step = 0; prevFocus = null; view.startBar = 0; selEntry = 0; });
+  defaultPlayMode();
     say(`Opened ${song.name}`);
   } catch { say('That file is not a Downbeat project'); }
   e.target.value = '';
 });
 
-async function renderAudio(loops) {
+// what: 'song' renders the arrangement once; a number renders the current section that many times.
+async function renderAudio(what, onProgress) {
   const sr = 44100;
-  const total = loops * song.bars * T.barTicks(song);
+  const tl = buildTimeline();
+  const src = what === 'song' ? { mode: 'song', tl } : { mode: 'section' };
+  const total = what === 'song' ? tl.total : what * sectionTicks(curSec());
   const seconds = total * tickDur() + 3;
   const ac = new OfflineAudioContext(2, Math.ceil(sr * seconds), sr);
   const bus = buildBus(ac);
@@ -1161,30 +1609,41 @@ async function renderAudio(loops) {
   const td = tickDur();
   let k = 0;
   const scheduleUntil = (limit) => {
-    while (k < total && 0.05 + k * td < limit) { scheduleTick(ctx, k, 0.05 + k * td, false); k++; }
+    while (k < total && 0.05 + k * td < limit) { scheduleTick(ctx, k, 0.05 + k * td, false, src); k++; }
   };
   const chunk = 1;
   scheduleUntil(chunk + 0.5);
   const quantum = 128 / sr;
   for (let s = chunk; s < seconds - 0.5; s += chunk) {
     const at = Math.round(s / quantum) * quantum;
-    ac.suspend(at).then(() => { scheduleUntil(at + chunk + 0.5); ac.resume(); });
+    ac.suspend(at).then(() => { scheduleUntil(at + chunk + 0.5); onProgress?.(at / seconds); ac.resume(); });
   }
   return ac.startRendering();
 }
 $('export').addEventListener('click', async () => {
   const btn = $('export');
-  btn.disabled = true;
-  say('Rendering audio');
+  if (btn.dataset.busy) return;
+  btn.dataset.busy = '1';
+  btn.setAttribute('aria-disabled', 'true');
+  const v = $('loops').value;
+  const secs = Math.round((v === 'song' ? buildTimeline().total : +v * sectionTicks(curSec())) * tickDur());
+  say(`Rendering ${secs} seconds of audio${secs > 90 ? '. This can take a minute.' : ''}`);
+  let last = -1;
   try {
-    const buf = await renderAudio(+$('loops').value);
+    const buf = await renderAudio(v === 'song' ? 'song' : +v, (f) => {
+      const pct = Math.floor(f * 10) * 10;
+      if (pct !== last) { last = pct; btn.textContent = `Rendering ${pct}%`; }
+    });
+    btn.textContent = 'Export audio';
     await deliver(encodeWav(buf), `${fileBase()}.wav`);
     say(`Audio ready, ${Math.round(buf.duration)} seconds`);
   } catch (err) {
     console.error(err);
     say('Export failed');
   } finally {
-    btn.disabled = false;
+    btn.textContent = 'Export audio';
+    delete btn.dataset.busy;
+    btn.removeAttribute('aria-disabled');
   }
 });
 
@@ -1192,6 +1651,8 @@ $('export').addEventListener('click', async () => {
 function renderAll() {
   updateTransport();
   renderSongSettings();
+  renderSections();
+  renderArrangement();
   renderGrid();
   renderTrackSettings();
   renderPads();
@@ -1199,6 +1660,7 @@ function renderAll() {
 renderAddInst();
 renderSaved();
 renderAll();
+defaultPlayMode();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});

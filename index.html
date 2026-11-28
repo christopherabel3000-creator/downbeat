@@ -25,17 +25,27 @@
     <h2 id="h-transport">Transport</h2>
     <div class="row-controls">
       <button id="play" type="button" class="primary">Play</button>
+      <label>Play <select id="playmode"><option value="section">This section on loop</option><option value="song">Whole song</option></select></label>
       <button id="record" type="button" aria-pressed="false">Record</button>
       <label>Tempo <input id="tempo" type="number" min="40" max="240" step="1" inputmode="numeric"></label>
       <button id="tap" type="button">Tap tempo</button>
       <label>Swing <input id="swing" type="range" min="0" max="100" step="5"></label>
       <label><input id="metronome" type="checkbox"> Metronome</label>
       <label><input id="countin" type="checkbox"> Count in before recording</label>
+      <button id="undo" type="button">Undo</button>
+      <button id="redo" type="button">Redo</button>
     </div>
   </section>
 
   <section aria-labelledby="h-pattern" class="panel">
     <h2 id="h-pattern">Pattern</h2>
+    <p id="section-heading" class="section-heading"></p>
+    <p id="now-playing" class="note"></p>
+    <div id="window-bar" class="window-bar">
+      <button id="win-prev" type="button">Earlier bars</button>
+      <span id="win-info"></span>
+      <button id="win-next" type="button">Later bars</button>
+    </div>
     <div id="grid" role="grid" aria-label="Pattern editor" class="grid"></div>
     <details class="help">
       <summary>Keyboard commands</summary>
@@ -44,6 +54,7 @@
         <li>Left and Right arrows: one step. Control plus arrow: one beat.</li>
         <li>Page Up and Page Down: previous or next bar. Home and End: start or end of the bar. Control Home and Control End: start or end of the pattern.</li>
         <li>Up and Down arrows: previous or next track, staying at the same point in time.</li>
+        <li>Shift Page Up and Shift Page Down: previous or next section.</li>
       </ul>
       <h3>Editing</h3>
       <ul>
@@ -57,14 +68,33 @@
       </ul>
       <h3>Listening and status</h3>
       <ul>
-        <li>Space: play or stop. Escape: stop.</li>
+        <li>Space: play or stop, using the Play setting. Shift Space: play the whole song from the start. Escape: stop.</li>
         <li>B: read this bar of the track. P: preview this bar of the track alone.</li>
         <li>T: transport status. I: track info.</li>
         <li>M: mute track. O: solo track. C: metronome on or off. R: record on or off.</li>
         <li>Comma and period: tempo down or up by 1, or by 5 with Shift.</li>
       </ul>
-      <p>Empty steps are read as just their position. While recording, play along with the letter row; hits snap to the nearest step.</p>
+      <p>The grid shows 8 bars at a time; moving past them brings the next bars in automatically. Empty steps are read as just their position. While recording, play along with the letter row; hits snap to the nearest step.</p>
     </details>
+  </section>
+
+  <section aria-labelledby="h-arr" class="panel">
+    <h2 id="h-arr">Song arrangement</h2>
+    <p id="song-summary" class="note"></p>
+    <h3>Sections</h3>
+    <div class="form-grid">
+      <label>Editing section <select id="section-select"></select></label>
+      <label>Section name <input id="section-name" type="text" autocomplete="off"></label>
+      <label>Section length <select id="bars"></select></label>
+    </div>
+    <div class="actions">
+      <button id="new-section" type="button">New empty section</button>
+      <button id="dup-section" type="button">Duplicate section</button>
+      <button id="del-section" type="button">Delete section</button>
+    </div>
+    <h3>Song order</h3>
+    <ol id="arrangement" class="arrangement"></ol>
+    <div id="entry-settings" class="entry-settings"></div>
   </section>
 
   <section aria-labelledby="h-track" class="panel">
@@ -84,7 +114,6 @@
       <label id="grouping-wrap">Beat grouping <select id="grouping"></select></label>
       <label>Key <select id="root"></select></label>
       <label>Scale <select id="scale"></select></label>
-      <label>Length <select id="bars"></select></label>
       <label>Drum kit <select id="kit"></select></label>
       <label>Swing feel <select id="swingunit"><option value="sixteenth">Sixteenth notes</option><option value="eighth">Eighth notes</option></select></label>
     </div>
@@ -101,7 +130,7 @@
 
   <section aria-labelledby="h-style" class="panel">
     <h2 id="h-style">Start from a style</h2>
-    <p class="note">Loading a style replaces the current pattern. Undo brings it back.</p>
+    <p class="note">Loading a style replaces the current song. Undo brings it back.</p>
     <div class="form-grid">
       <label>Style <select id="style"></select></label>
       <button id="load-style" type="button">Load style</button>
@@ -118,7 +147,7 @@
       <button id="delete-saved" type="button">Delete saved song</button>
     </div>
     <div class="form-grid">
-      <label>Export length <select id="loops"><option value="1">Play the pattern once</option><option value="2">2 times</option><option value="4" selected>4 times</option><option value="8">8 times</option><option value="16">16 times</option></select></label>
+      <label>Export length <select id="loops"><option value="song" selected>Whole song</option><option value="1">This section once</option><option value="2">This section 2 times</option><option value="4">This section 4 times</option><option value="8">This section 8 times</option></select></label>
       <button id="export" type="button">Export audio</button>
       <button id="export-json" type="button">Download project file</button>
       <label class="file-label">Open project file <input id="import-json" type="file" accept=".json,application/json"></label>

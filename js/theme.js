@@ -162,9 +162,31 @@ export function themeSong() {
   keys.notes[63 * 8] = { deg: I, len: 8, vel: 0.75 };
   box.notes[63 * 4] = { deg: I, len: 4, vel: 0.8 };
 
+  const tracks = [box, marimba, lead, vibes, keys, pad, strings, harp, bass, kick, snare, rim, hat, open, shaker, ...toms, crash];
+  // Cut the 64 bars into sections; the second verse repeats the first.
+  const parts = [
+    ['Intro', 1, 8], ['Verse', 9, 8], ['Build', 25, 8], ['Chorus', 33, 8],
+    ['Chorus, full', 41, 8], ['Bridge', 49, 8], ['Final chorus', 57, 8],
+  ];
+  const sections = parts.map(([name, start, bars], i) => {
+    const notes = {};
+    for (const t of tracks) {
+      const spb = 4 * t.res, lo = (start - 1) * spb, hi = lo + bars * spb;
+      const out = {};
+      for (const [k, v] of Object.entries(t.notes)) {
+        if (+k < lo || +k >= hi) continue;
+        out[+k - lo] = v.len ? { ...v, len: Math.min(v.len, hi - +k) } : { ...v };
+      }
+      notes[t.id] = out;
+    }
+    return { id: `themesec${i}`, name, bars, notes };
+  });
+  const entry = (i, repeats = 1) => ({ id: `themeent${i}${repeats}`, section: `themesec${i}`, repeats, transpose: 0, mute: [] });
+  for (const t of tracks) delete t.notes;
   return {
-    version: 1, name: 'First Light', tempo: 104, swing: 10, swingUnit: 'sixteenth', timeSig: '4/4', grouping: [1, 1, 1, 1],
-    root: 2, scale: 'major', bars: 64, kit: 'punchy', metronome: false, countIn: true,
-    tracks: [box, marimba, lead, vibes, keys, pad, strings, harp, bass, kick, snare, rim, hat, open, shaker, ...toms, crash],
+    version: 2, name: 'First Light', tempo: 104, swing: 10, swingUnit: 'sixteenth', timeSig: '4/4', grouping: [1, 1, 1, 1],
+    root: 2, scale: 'major', kit: 'punchy', metronome: false, countIn: true,
+    tracks, sections, arrangement: [entry(0), entry(1, 2), entry(2), entry(3), entry(4), entry(5), entry(6)],
+    current: 'themesec0',
   };
 }

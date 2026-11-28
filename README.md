@@ -17,6 +17,15 @@ Tab into the pattern editor. Each track is a row and each step is a cell.
 
 The full list is under "Keyboard commands" on the page. Empty steps are read as just their position, so you hear "e", "and", "a" as you move through a beat. The bar number is read only when it changes.
 
+## Songs of any length
+
+A song is made of sections, such as Intro, Verse, Chorus and Bridge. Each section is its own pattern, from 1 to 64 bars. The song order lists which sections play and how often. Each entry in the list can repeat a section up to 16 times, shift its key, or mute tracks, so a song can run hundreds of bars, and a fix to the chorus applies everywhere the chorus plays.
+
+- Shift Page Up and Shift Page Down move between sections in the pattern editor.
+- The Play setting chooses between looping the current section and playing the whole song. Shift Space always plays the whole song from the start.
+- The grid builds 8 bars at a time around the cursor. Keyboard movement still covers the whole section.
+- Export audio renders the whole song, or just the current section.
+
 ## Files
 
 - `index.html`, `styles.css`: the page
