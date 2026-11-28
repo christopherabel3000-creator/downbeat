@@ -1,6 +1,6 @@
 // Network first so updates show up right away; falls back to the cache when offline.
-const CACHE = 'downbeat-v3';
-const SHELL = ['./', 'index.html', 'styles.css', 'js/app.js', 'js/audio.js', 'js/theory.js', 'js/presets.js', 'js/theme.js', 'manifest.webmanifest', 'icons/icon-192.png'];
+const CACHE = 'downbeat-v4';
+const SHELL = ['./', 'index.html', 'styles.css', 'js/app.js', 'js/audio.js', 'js/theory.js', 'js/presets.js', 'js/theme.js', 'js/afterhours.js', 'manifest.webmanifest', 'icons/icon-192.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

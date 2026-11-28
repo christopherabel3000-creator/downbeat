@@ -2,6 +2,7 @@
 import { TIME_SIGS } from './theory.js';
 import { MELODIC } from './audio.js';
 import { themeSong } from './theme.js';
+import { afterHours } from './afterhours.js';
 
 let counter = 0;
 export const uid = () => 't' + Date.now().toString(36) + (counter++).toString(36);
@@ -72,6 +73,10 @@ export const STYLES = {
   theme: {
     name: "Claude's theme: First Light (64 bars)",
     make: themeSong,
+  },
+  afterhours: {
+    name: 'After Hours, a rap beat (80 bars)',
+    make: afterHours,
   },
   hiphop: {
     name: 'Slow hip-hop',
